@@ -80,7 +80,22 @@ Class declarations and instantiations remain persistent after the code has execu
 
 ## ERROR CS1525
 
-If you spot error CS1525 about an unexpected symbol, typically that indicates an issue with the previous line being incomplete. Check that the previous statement before the error is valid, rather than the line with the reported error. Often, this happens when a "using" directive is included in the code; they should be omitted.
+If you spot error CS1525 about an unexpected symbol, typically that indicates an issue with the previous line being incomplete. Check that the previous statement before the error is valid, rather than the line with the reported error.
+
+## REQUIRED: `usings` Field for /exec
+
+The `usings` field is **required** for any code that uses Unity or other external namespaces. Always include it:
+
+```json
+{"code": "Debug.Log(\"hello\");", "usings": "using UnityEngine;"}
+```
+
+For multiple namespaces:
+```json
+{"code": "var guids = AssetDatabase.FindAssets(\"t:Prefab\", new[] {\"Assets\"});", "usings": "using UnityEngine; using UnityEditor;"}
+```
+
+The Evaluator is a REPL — state persists across calls. The `usings` statements are executed before your code on each call. This is necessary because the Evaluator no longer injects default namespaces to avoid conflicts with Unity's modular DLL architecture.
 
 ---
 
@@ -99,8 +114,11 @@ Main endpoint for executing code in the running editor immediately using Mono.CS
 
 **Request body:**
 ```json
-{"code": "// Your C# code here\nDebug.Log(\"hi\");"}
+{"code": "// Your C# code here\nDebug.Log(\"hi\");", "usings": "using UnityEngine;"}
 ```
+
+- `code` (required): C# code to execute (statements or expressions).
+- `usings` (optional): Semicolon-separated `using` statements to run **before** the code. Required for Unity types since the Evaluator no longer injects default namespaces. Example: `"using UnityEngine; using System.Collections;"`
 
 **Recommended usage with file payload:**
 For complex multi-line code, save your JSON to a file and use `--data-binary`:
@@ -120,9 +138,16 @@ or
 ### Mono.CSharp.Evaluator Limitations
 
 The `/exec` endpoint uses Mono's C# evaluator which has restrictions:
+- **Namespace resolution**: The Evaluator no longer injects default `using` statements. You **must** provide them via the `usings` field. Example: `{"code": "Debug.Log(\"hi\");", "usings": "using UnityEngine;"}`
 - No local functions: Cannot define `void Helper() {}` inside another method
 - String interpolation: May require careful escaping in JSON payloads; string concatenation is safer
 - Works fine: Standard loops, conditionals, reflection, property/field access via reflection
+- **CS1685 warnings** (harmless): Predefined types may be defined multiple times between `System.dll` and `System.Core.dll` — the Evaluator uses the correct definition.
+- **CS0105 warnings** (harmless): `using` statements are re-run on each call (REPL behavior), causing "already appeared" warnings.
+
+### Assembly Reference Architecture
+
+The Evaluator references assemblies **once** during initialization (`Init()`), not on every `Execute()` call. This avoids CS0433 duplicate type errors caused by Unity's modular DLL architecture (monolithic `UnityEngine.dll` redirector vs. modular `UnityEngine.CoreModule.dll`). Only `UnityEngine.CoreModule.dll` is referenced to provide core types (`Debug`, `GameObject`, etc.).
 
 ### POST /compile
 Secondary endpoint that has the same input and response format as /exec, but does so by writing a temporary script. This causes the asset database to refresh, domain to reload, and the server restarts after compilation succeeds. If compilation fails, it may be necessary to clean up manually. This path is not recommended but exists for legacy reasons.
@@ -182,8 +207,9 @@ Triggers `AssetDatabase.Refresh()`. This must be called after modifying assets o
 
 ## Code Patterns for the Compile Cycle
 
-Your code goes into a `private static void Execute()` method body. You have full access
-to `UnityEngine`, `UnityEditor`, `System.IO`, `System.Linq`, and everything in the project.
+**For `/exec` endpoint**: Provide `using` statements in the `usings` field. Your code is executed directly via the Evaluator (no method wrapper).
+
+**For `/compile` endpoint**: Your code goes into a `private static void Execute()` method body. You have full access to `UnityEngine`, `UnityEditor`, `System.IO`, `System.Linq`, and everything in the project.
 
 ### Creating a Prefab
 ```csharp
@@ -285,6 +311,13 @@ result = bridge.compile_exec("""
     Debug.Log($"Found {guids.Length} prefabs");
 """)
 print(result)  # {"success": true, "logs": ["[Log] Found 42 prefabs"]}
+
+# Exec execution (no domain reload - uses Mono.CSharp.Evaluator at runtime)
+# IMPORTANT: Always provide 'usings' for Unity types
+result = bridge.exec("""
+    Debug.Log("Hello from Evaluator!");
+""", usings="using UnityEngine;")
+print(result)  # {"success": true, "output": "[Log] Hello from Evaluator!"}
 
 # Coroutine execution (no domain reload - uses Mono.CSharp.Evaluator at runtime)
 result = bridge.coroutine_exec("""

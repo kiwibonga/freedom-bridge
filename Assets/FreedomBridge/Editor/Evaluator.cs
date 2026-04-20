@@ -90,17 +90,13 @@ namespace FreedomBridge
             // ── Reference all currently loaded assemblies ─────────────────────
             ReferenceLoadedAssemblies();
 
-            // ── Pre-import common namespaces ──────────────────────────────────
-            // Skip System.* to avoid mscorlib duplicate type errors (Evaluator loads it internally)
-            var usings = new[]
-            {
-                "using UnityEngine;",
-                "using UnityEditor;",
-                "using UnityEditor.SceneManagement;",
-                "using UnityEngine.SceneManagement;"
-            };
-            foreach (var u in usings)
-                _runMethod.Invoke(_evaluator, new object[] { u });
+            // NOTE: We do NOT inject default using statements here.
+            // The Evaluator is a REPL — using statements persist across calls.
+            // Callers should provide their own using statements via the 'usings'
+            // parameter in Execute(code, usings). This gives full control over
+            // namespace resolution and avoids conflicts with Unity's modular DLL
+            // architecture.
+            // Default usings are provided by the server in HandleExec.
 
             Debug.Log("[FreedomBridge] Mono.CSharp.Evaluator ready.");
         }
@@ -112,7 +108,9 @@ namespace FreedomBridge
         private static readonly HashSet<string> _facadeNames = new HashSet<string>(
             StringComparer.OrdinalIgnoreCase)
         {
-            "UnityEngine",           // monolithic facade for all UnityEngine.* modules
+            // Note: "UnityEngine" (the monolithic DLL) is intentionally NOT in this list
+            // when modular DLLs are present, because we need to reference it for type resolution.
+            // Only skip the actual facade DLLs that duplicate modular types.
             "UnityEngine.Networking", // legacy networking facade
             "Unity.Analytics",
         };
@@ -133,39 +131,75 @@ namespace FreedomBridge
                     if (asm.IsDynamic) continue;
 
                     name = asm.GetName().Name;
+                    var loc = asm.Location;
 
                     // Skip mscorlib - Mono.CSharp.Evaluator already loads it internally
                     if (name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    // Skip monolithic facades when modular equivalents are loaded
-                    if (hasModular && _facadeNames.Contains(name)) continue;
+                    // Skip assemblies without a location (e.g., dynamic assemblies)
+                    if (string.IsNullOrEmpty(loc)) continue;
 
                     // Skip already-referenced paths
-                    var loc = asm.Location;
-                    if (string.IsNullOrEmpty(loc)) continue;
                     if (!_referencedPaths.Add(loc)) continue;
 
-                    _refMethod.Invoke(_evaluator, new object[] { asm });
+                    // When modular UnityEngine DLLs are loaded, we need to reference ONLY
+                    // UnityEngine.CoreModule.dll (which contains Debug, GameObject, etc.)
+                    // and skip everything else to avoid CS0433 duplicate type errors.
+                    // Unity ships both a monolithic UnityEngine.dll (redirector) and modular
+                    // DLLs (UnityEngine.CoreModule.dll, etc.) — referencing both causes
+                    // CS0433 because they contain the same types.
+                    if (hasModular && name.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Only reference UnityEngine.CoreModule.dll - it contains the core types
+                        // (Debug, GameObject, MonoBehaviour, etc.) needed for most code.
+                        if (name != "UnityEngine.CoreModule")
+                            continue; // Skip redirectors, other modules, facades
+                    }
+                    // Reference the main UnityEditor.dll (not the per-module ones) so that
+                    // UnityEditor.EditorApplication and other editor APIs are available in /exec.
+                    if (hasModular && name.StartsWith("UnityEditor", StringComparison.OrdinalIgnoreCase) &&
+                        name != "UnityEditor.CoreModule")
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        _refMethod.Invoke(_evaluator, new object[] { asm });
+                        Debug.Log($"[FreedomBridge] Referenced: {name} ({loc})");
+                    }
+                    catch (Exception refEx)
+                    {
+                        Debug.Log($"[FreedomBridge] Failed to reference {name}: {refEx.InnerException?.Message ?? refEx.Message}");
+                    }
                 }
                 catch (Exception ex) 
                 { 
-                    Debug.Log($"[FreedomBridge] Skipping assembly reference ({name ?? "unknown"}): {ex.Message}"); 
+                    // Only log non-duplicate errors to avoid noise
+                    if (!ex.Message.Contains("already defined"))
+                        Debug.Log($"[FreedomBridge] Skipping assembly reference ({name ?? "unknown"}): {ex.Message}"); 
                 }
             }
         }
 
         /// <summary>
         /// Execute C# code via Mono.CSharp.Evaluator.
-        /// Logs written to the Unity console during execution are captured and returned.
+        /// The Evaluator is a REPL — state (using statements, referenced assemblies,
+        /// declared variables) persists across calls until ResetSession().
         /// </summary>
-        public static string Execute(string code)
+        /// <param name="code">C# code to execute (statements or expressions).</param>
+        /// <param name="usings">
+        /// Optional semicolon-separated using statements to run before the code.
+        /// E.g. "using UnityEngine; using System.Collections;"
+        /// This allows the caller to control namespace resolution without relying
+        /// on the Evaluator's built-in using statements which can conflict with
+        /// Unity's modular DLL architecture.
+        /// </param>
+        public static string Execute(string code, string usings = null)
         {
             if (_evaluator == null)
                 throw new InvalidOperationException("Evaluator not initialized.");
-
-            // Reference any assemblies loaded since Init() (e.g. after a prior /compile)
-            ReferenceLoadedAssemblies();
 
             var logs = new List<string>();
             Application.LogCallback capture = (msg, _, type) =>
@@ -173,9 +207,32 @@ namespace FreedomBridge
             Application.logMessageReceived += capture;
 
             _reportWriter?.GetStringBuilder().Clear();
+            if (_reportWriter == null)
+            {
+                return "[FreedomBridge] Error: _reportWriter is null";
+            }
+
+            // Re-register CaptureLog in case it was lost during domain reload
+            try
+            {
+                var serverType = typeof(FreedomBridgeServer);
+                var captureLogMethod = serverType.GetMethod("CaptureLog", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                if (captureLogMethod != null)
+                {
+                    Application.logMessageReceived += (Application.LogCallback)captureLogMethod.CreateDelegate(typeof(Application.LogCallback));
+                }
+            }
+            catch { /* Ignore errors during re-registration */ }
 
             try
             {
+                // 1. Run any provided using statements first (via Run, not Execute)
+                if (!string.IsNullOrEmpty(usings))
+                {
+                    _runMethod.Invoke(_evaluator, new object[] { usings });
+                }
+
+                // 2. Execute the user's code
                 _runMethod.Invoke(_evaluator, new object[] { code });
 
                 // Collect compiler diagnostics and Unity console output

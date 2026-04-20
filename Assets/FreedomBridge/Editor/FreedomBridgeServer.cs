@@ -59,8 +59,26 @@ namespace FreedomBridge
 
      private static void OnAfterReload()
         {
+            // Re-attach log capture — Unity resets Application.logMessageReceived on domain reload
+            Application.logMessageReceived += CaptureLog;
+
             // Re-attach Tick handler
             EditorApplication.update += Tick;
+
+            // Clear Evaluator's assembly reference cache so assemblies get re-referenced
+            // after domain reload (Assembly-CSharp.dll is recompiled with new content)
+            try
+            {
+                var evalType = typeof(Evaluator);
+                var referencedPathsField = evalType.GetField("_referencedPaths", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                if (referencedPathsField != null)
+                {
+                    var set = referencedPathsField.GetValue(null) as System.Collections.Generic.HashSet<string>;
+                    if (set != null) set.Clear();
+                    Debug.Log("[FreedomBridge] Cleared Evaluator assembly reference cache after domain reload");
+                }
+            }
+            catch { /* Ignore */ }
 
             // Start the server
             StartServer();
@@ -290,6 +308,9 @@ namespace FreedomBridge
             var code = JsonField(body, "code");
             if (string.IsNullOrEmpty(code)) { RespondJson(ctx, Error("Missing 'code' field"), 400); return; }
 
+            // Optional: caller can provide using statements to run before the code
+            var usings = JsonField(body, "usings");
+
             // Block this thread until main thread finishes execution (with timeout)
             string result = null;
             string error  = null;
@@ -297,7 +318,7 @@ namespace FreedomBridge
 
             RunOnMainThread(() =>
             {
-                try   { result = Evaluator.Execute(code); }
+                try   { result = Evaluator.Execute(code, usings); }
                 catch (Exception ex) { error = ex.ToString(); }
                 finally { done.Set(); }
             });
