@@ -163,6 +163,7 @@ namespace FreedomBridge
         public static void StopServer()
         {
             _running = false;
+            _listenCts?.Cancel();
             try { _listener?.Stop(); } catch { }
             _listener = null;
         }
@@ -231,15 +232,46 @@ namespace FreedomBridge
 
         // ── HTTP Listener loop ────────────────────────────────────────────────────
 
+        // Track so StopServer can abort a blocked GetContext.
+        private static CancellationTokenSource _listenCts;
+
         private static void ListenLoop()
         {
-            while (_running)
-            {
-                HttpListenerContext ctx;
-                try { ctx = _listener.GetContext(); }
-                catch { break; }
+            _listenCts = new CancellationTokenSource();
+            var token = _listenCts.Token;
 
-                ThreadPool.QueueUserWorkItem(_ => HandleRequest(ctx));
+            while (!token.IsCancellationRequested)
+            {
+                HttpListenerContext ctx = null;
+                try
+                {
+                    // Use synchronous GetContext() on this background thread.
+                    // Mono's HttpListener BeginGetContext/async I/O is broken (wait handle
+                    // is never signaled), so we fall back to the blocking sync call.
+                    // StopServer() calls _listener.Stop() which throws ObjectDisposedException
+                    // here, cleanly unblocking the thread.
+                    ctx = _listener.GetContext();
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (_running)
+                        Debug.LogError($"[FreedomBridge] ListenLoop: GetContext failed: {ex.Message}");
+                    break;
+                }
+
+                try
+                {
+                    ThreadPool.QueueUserWorkItem(_ => HandleRequest(ctx));
+                }
+                catch (Exception ex)
+                {
+                    if (_running)
+                        Debug.LogError($"[FreedomBridge] ListenLoop: QueueUserWorkItem failed: {ex.Message}");
+                }
             }
         }
 
@@ -572,12 +604,20 @@ namespace FreedomBridge
 
         private static void RespondJson(HttpListenerContext ctx, string json, int statusCode = 200)
         {
-            var bytes = Encoding.UTF8.GetBytes(json);
-            ctx.Response.StatusCode = statusCode;
-            ctx.Response.ContentType = "application/json";
-            ctx.Response.ContentLength64 = bytes.Length;
-            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
-            ctx.Response.OutputStream.Close();
+            try
+            {
+                var bytes = Encoding.UTF8.GetBytes(json);
+                ctx.Response.StatusCode = statusCode;
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.ContentLength64 = bytes.Length;
+                ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                ctx.Response.OutputStream.Flush();
+                ctx.Response.Close();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[FreedomBridge] RespondJson failed: {ex.Message}");
+            }
         }
 
         // ── Tiny JSON helpers (no external dep) ──────────────────────────────────
