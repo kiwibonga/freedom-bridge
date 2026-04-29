@@ -29,6 +29,7 @@ namespace FreedomBridge
         private static volatile bool _running = false;
         private static System.DateTime _lastDomainReloadTime = System.DateTime.Now;
         private static int _errorCount = 0;
+        private static int _pendingCompileErrors = 0;
         private static readonly List<string> _compilationLogs = new List<string>();
         private static readonly HashSet<string> _seenMessages = new HashSet<string>();
         private static readonly object _logsLock = new object();
@@ -41,6 +42,10 @@ namespace FreedomBridge
             Application.logMessageReceived += CaptureLog;
             AssemblyReloadEvents.beforeAssemblyReload += OnBeforeReload;
             AssemblyReloadEvents.afterAssemblyReload += OnAfterReload;
+            
+            // Register script compilation callbacks to capture compile errors
+            UnityEditor.Compilation.CompilationPipeline.compilationStarted += OnScriptCompilationStarted;
+            UnityEditor.Compilation.CompilationPipeline.compilationFinished += OnScriptCompilationCompleted;
 
             // Resume any pending compile-cycle job that survived the domain reload
             ScriptExecutor.ResumePendingJob();
@@ -51,6 +56,12 @@ namespace FreedomBridge
         private static void OnBeforeReload()
         {
             _lastDomainReloadTime = System.DateTime.Now;
+            // Stop play mode if running (important for script recompilation)
+            if (EditorApplication.isPlayingOrWillChangePlaymode && EditorApplication.isPlaying)
+            {
+                Debug.Log("[FreedomBridge] Stopping play mode before domain reload...");
+                EditorApplication.isPlaying = false;
+            }
             // Don't clear logs here - capture errors that happen during compilation
             StopServer();
             EditorApplication.update -= Tick;
@@ -86,10 +97,11 @@ namespace FreedomBridge
 
         // ── ScriptCompilation callbacks ───────────────────────────────────────────
 
-        private static void OnScriptCompilationStarted()
+        private static void OnScriptCompilationStarted(object obj)
         {
             Debug.Log("[FreedomBridge] Script compilation started");
             _errorCount = 0;
+            _pendingCompileErrors = 0;
             lock (_logsLock)
             {
                 _compilationLogs.Clear();
@@ -98,43 +110,11 @@ namespace FreedomBridge
 
         // LSP doesn't know CompiledScript but this compiles at runtime
         // Method signature must be: void(object[], bool, string) for the callback
-        private static void OnScriptCompilationCompleted(object scripts, bool successful, string logFile)
+        private static void OnScriptCompilationCompleted(object obj)
         {
-            Debug.Log($"[FreedomBridge] Script compilation completed, successful={successful}, logFile={logFile}");
-            
-            if (!successful && !string.IsNullOrEmpty(logFile))
-            {
-                try
-                {
-                    if (System.IO.File.Exists(logFile))
-                    {
-                        var logContent = System.IO.File.ReadAllText(logFile);
-                        foreach (var line in logContent.Split('\n'))
-                        {
-                            var trimmed = line.Trim();
-                            if (!string.IsNullOrWhiteSpace(trimmed))
-                            {
-                                lock (_logsLock)
-                                {
-                                    _compilationLogs.Add(trimmed);
-                                }
-                                
-                                if (trimmed.Contains(("error CS")))
-                                {
-                                    _errorCount++;
-                                }
-                            }
-                        }
-                        
-                        Debug.Log($"[FreedomBridge] Loaded {_compilationLogs.Count} compilation log entries, {_errorCount} errors");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Debug.LogWarning($"[FreedomBridge] Failed to read compilation log: {ex.Message}");
-                }
-            }
+            Debug.Log("[FreedomBridge] Script compilation completed");
         }
+
 
         // ── Server start/stop ────────────────────────────────────────────────────
 
@@ -437,11 +417,47 @@ namespace FreedomBridge
             }
         }
 
+        /// <summary>Stop play mode if it's running. Returns true if play mode was stopped.</summary>
+        private static bool StopPlayMode()
+        {
+            // Cannot check play mode from background thread - delegate to main thread
+            bool wasPlaying = false;
+            var done = new ManualResetEventSlim(false);
+            
+            RunOnMainThread(() =>
+            {
+                try
+                {
+                    if (EditorApplication.isPlayingOrWillChangePlaymode && EditorApplication.isPlaying)
+                    {
+                        Debug.Log("[FreedomBridge] Stopping play mode before refresh...");
+                        EditorApplication.isPlaying = false;
+                        wasPlaying = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[FreedomBridge] Failed to check play mode: {ex.Message}");
+                }
+                finally
+                {
+                    done.Set();
+                }
+            });
+            
+            done.Wait(TimeSpan.FromSeconds(2));
+            return wasPlaying;
+        }
+
         private static void HandleRefresh(HttpListenerContext ctx)
         {
+            // Stop play mode if running (critical for script recompilation)
+            StopPlayMode();
+            
             // Clear logs and error count before triggering refresh
             // This ensures we only capture errors from this compilation cycle
             _errorCount = 0;
+            _pendingCompileErrors = 0;
             lock (_logsLock)
             {
                 _compilationLogs.Clear();
@@ -465,7 +481,7 @@ namespace FreedomBridge
             done.Wait(TimeSpan.FromSeconds(5));
 
             if (error != null) { RespondJson(ctx, Error(error)); return; }
-            RespondJson(ctx, "{\"success\":true,\"message\":\"Refresh queued. Domain reload may follow if scripts changed.\"}");
+            RespondJson(ctx, "{\"success\":true,\"message\":\"Refresh queued. Domain reload may follow if scripts changed. (Play mode was stopped before refresh.)\"}");
         }
 
         // ── Coroutine endpoint handler ───────────────────────────────────────────────
@@ -556,14 +572,45 @@ namespace FreedomBridge
             float playTime = 0f;
             string projectName = "Unknown";
             bool isImporting = false;
+            bool isCompiling = false;
+            string compileStatus = "ready";
             
             try { isPlaying = Application.isPlaying; } catch { }
             try { projectName = Application.productName; } catch { }
             try { isImporting = EditorApplication.isUpdating; } catch { }
+            try { isCompiling = EditorApplication.isUpdating; } catch { }
             
             if (isPlaying)
             {
                 try { playTime = Time.realtimeSinceStartup; } catch { }
+            }
+            
+            // Determine compile status
+            // errorCount includes ALL errors (compile + runtime), pendingErrors only tracks compile errors
+            // Use a different approach: count actual error CS entries in logs
+            int actualCompileErrors = 0;
+            lock (_logsLock)
+            {
+                foreach (var log in _compilationLogs)
+                {
+                    if (log.Contains("error CS"))
+                    {
+                        actualCompileErrors++;
+                    }
+                }
+            }
+            
+            if (isCompiling)
+            {
+                compileStatus = "compiling";
+            }
+            else if (actualCompileErrors > 0)
+            {
+                compileStatus = "errors";
+            }
+            else
+            {
+                compileStatus = "ready";
             }
 
             string lastReload = _lastDomainReloadTime.ToString("o");
@@ -575,8 +622,12 @@ namespace FreedomBridge
                    $"\"projectName\":{JsonString(projectName)}," +
                    $"\"lastDomainReload\":\"{lastReload}\"," +
                    $"\"isImporting\":{isImporting.ToString().ToLower()}," +
-                   $"\"errorCount\":{errorCount}}}";
+                   $"\"isCompiling\":{isCompiling.ToString().ToLower()}," +
+                   $"\"compileStatus\":\"{compileStatus}\"," +
+                   $"\"errorCount\":{errorCount}," +
+                   $"\"pendingErrors\":{_pendingCompileErrors}}}";
         }
+        
 
         private static string Logs()
         {
