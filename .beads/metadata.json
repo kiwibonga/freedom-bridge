@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "freedom_bridge_improvements",
+  "project_id": "d3b0bc41-6e75-4f7b-865e-23874569258d"
+}
