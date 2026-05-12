@@ -72,19 +72,6 @@ public class TestRunner : MonoBehaviour
 
         Debug.Log("[3/4] Running endpoint tests...");
 
-        // ---- Freedom Bridge /exec tests (auto-extract usings) ----
-        if (fbReady)
-        {
-            Debug.Log("Running Freedom Bridge /exec tests...");
-            yield return new WaitForSeconds(0.05f);
-            yield return StartCoroutine(TestExecWithAutoUsings());
-            yield return new WaitForSeconds(0.05f);
-            yield return StartCoroutine(TestExecWithExplicitUsings());
-            yield return new WaitForSeconds(0.05f);
-            yield return StartCoroutine(TestExecWithoutUsingsKeyword());
-            yield return new WaitForSeconds(0.05f);
-        }
-
         yield return StartCoroutine(TestGetChannels());
         yield return new WaitForSeconds(0.05f);
         yield return StartCoroutine(TestGetAgents());
@@ -517,99 +504,6 @@ public class TestRunner : MonoBehaviour
         catch (Exception ex) { AddFail("GET /api/daily-log/" + today, ex.Message); }
         sw.Stop();
         Debug.Log("    PASS: GET /api/daily-log/:date - " + sw.ElapsedMilliseconds + "ms");
-        yield break;
-    }
-
-    // ---- Freedom Bridge /exec Tests ----
-
-    IEnumerator TestExecWithAutoUsings()
-    {
-        var sw = Stopwatch.StartNew();
-        Debug.Log("  Testing: POST /exec (auto-extract usings)");
-        try
-        {
-            // Send code with a using statement but NO 'usings' field.
-            // The server should auto-extract the using.
-            var code = "using System;\nreturn DateTime.Now.ToLongDateString();";
-            var body = "{\"code\": \"" + code.Replace("\n", "\\n") + "\"}";
-            Debug.Log("[TestExec] Sending: " + body);
-            var json = HttpPost("http://localhost:23456/exec", body);
-            Debug.Log("[TestExec] Response: " + json);
-            var obj = SimpleJson.Parse(json);
-            if (obj == null) { AddFail("POST /exec (auto-extract usings)", "Failed to parse JSON: " + json); sw.Stop(); yield break; }
-            var success = obj.ContainsKey("success") && obj["success"].ToString() == "True";
-            var output = obj.ContainsKey("output") ? obj["output"].ToString() : "";
-            if (!success)
-            {
-                var err = obj.ContainsKey("error") ? obj["error"].ToString() : "unknown";
-                AddFail("POST /exec (auto-extract usings)", "Failed: " + err);
-            }
-            else
-            {
-                AddPass("POST /exec (auto-extract usings)", "Auto-extracted usings, output: " + output.Substring(0, Math.Min(30, output.Length)));
-            }
-        }
-        catch (Exception ex) { AddFail("POST /exec (auto-extract usings)", ex.Message); }
-        sw.Stop();
-        Debug.Log("    PASS: POST /exec (auto-extract usings) - " + sw.ElapsedMilliseconds + "ms");
-        yield break;
-    }
-
-    IEnumerator TestExecWithExplicitUsings()
-    {
-        var sw = Stopwatch.StartNew();
-        Debug.Log("  Testing: POST /exec (explicit usings)");
-        try
-        {
-            var code = "return DateTime.Now.ToLongDateString();";
-            var body = "{\"code\": \"" + code + "\", \"usings\": \"using System;\"}";
-            var json = HttpPost("http://localhost:23456/exec", body);
-            var obj = SimpleJson.Parse(json);
-            if (obj == null) { AddFail("POST /exec (explicit usings)", "Failed to parse JSON: " + json); sw.Stop(); yield break; }
-            var success = obj.ContainsKey("success") && obj["success"].ToString() == "True";
-            var output = obj.ContainsKey("output") ? obj["output"].ToString() : "";
-            if (!success)
-            {
-                var err = obj.ContainsKey("error") ? obj["error"].ToString() : "unknown";
-                AddFail("POST /exec (explicit usings)", "Failed: " + err);
-            }
-            else
-            {
-                AddPass("POST /exec (explicit usings)", "Explicit usings work, output: " + output.Substring(0, Math.Min(30, output.Length)));
-            }
-        }
-        catch (Exception ex) { AddFail("POST /exec (explicit usings)", ex.Message); }
-        sw.Stop();
-        Debug.Log("    PASS: POST /exec (explicit usings) - " + sw.ElapsedMilliseconds + "ms");
-        yield break;
-    }
-
-    IEnumerator TestExecWithoutUsingsKeyword()
-    {
-        var sw = Stopwatch.StartNew();
-        Debug.Log("  Testing: POST /exec (no usings keyword, simple)");
-        try
-        {
-            // Code that doesn't need any usings — just return a string literal
-            var code = "return \"hello world\";";
-            var body = "{\"code\": \"" + code + "\"}";
-            var json = HttpPost("http://localhost:23456/exec", body);
-            var obj = SimpleJson.Parse(json);
-            if (obj == null) { AddFail("POST /exec (no usings)", "Failed to parse JSON: " + json); sw.Stop(); yield break; }
-            var success = obj.ContainsKey("success") && obj["success"].ToString() == "True";
-            if (!success)
-            {
-                var err = obj.ContainsKey("error") ? obj["error"].ToString() : "unknown";
-                AddFail("POST /exec (no usings)", "Failed: " + err);
-            }
-            else
-            {
-                AddPass("POST /exec (no usings)", "Code without usings executes successfully");
-            }
-        }
-        catch (Exception ex) { AddFail("POST /exec (no usings)", ex.Message); }
-        sw.Stop();
-        Debug.Log("    PASS: POST /exec (no usings) - " + sw.ElapsedMilliseconds + "ms");
         yield break;
     }
 

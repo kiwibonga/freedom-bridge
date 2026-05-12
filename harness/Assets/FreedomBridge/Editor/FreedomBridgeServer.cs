@@ -320,30 +320,8 @@ namespace FreedomBridge
             var code = JsonField(body, "code");
             if (string.IsNullOrEmpty(code)) { RespondJson(ctx, Error("Missing 'code' field"), 400); return; }
 
-            // Optional: caller can provide using statements to run before the code.
-            // If omitted, auto-extract usings from the code itself.
+            // Optional: caller can provide using statements to run before the code
             var usings = JsonField(body, "usings");
-
-            if (string.IsNullOrEmpty(usings))
-            {
-                // Auto-extract usings from the code
-                var extracted = UsingExtractor.ExtractUsings(code);
-                if (extracted.Count > 0)
-                {
-                    // Prefix each namespace with "using " and suffix with ";" for the Evaluator
-                    var usingsParts = new System.Collections.Generic.List<string>();
-                    for (int i = 0; i < extracted.Count; i++)
-                    {
-                        usingsParts.Add("using " + extracted[i] + ";");
-                    }
-                    usings = string.Join("; ", usingsParts);
-                    Debug.Log($"[FreedomBridge] Auto-extracted {extracted.Count} using statements: {usings}");
-                }
-                else
-                {
-                    Debug.Log("[FreedomBridge] No using statements found in code");
-                }
-            }
 
             // Block this thread until main thread finishes execution (with timeout)
             string result = null;
